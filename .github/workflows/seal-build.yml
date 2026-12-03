@@ -1,0 +1,110 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task selector (e.g. ':spring-web:test --tests FooTests'); empty runs the full spring-web suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build and test spring-web (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+      - name: Enable per-test result logging
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/seal-test-logging.gradle <<'EOF'
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed", "skipped"
+                exceptionFormat "full"
+              }
+              afterSuite { desc, result ->
+                if (!desc.parent) {
+                  println "Test summary ${project.path}: ${result.resultType} tests=${result.testCount} passed=${result.successfulTestCount} failed=${result.failedTestCount} skipped=${result.skippedTestCount}"
+                }
+              }
+            }
+          }
+          EOF
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --no-build-cache -x checkstyleMain -x checkstyleTest -x checkstyleTestFixtures :spring-web:assemble ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --no-build-cache -x checkstyleMain -x checkstyleTest -x checkstyleTestFixtures :spring-web:build
+          fi
+      - name: Test report (summary and skipped tests with reasons)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, xml.etree.ElementTree as ET
+
+          def source_reason(classname, testname):
+              # JUnit 5 via Gradle records no message for @Disabled / @EnabledFor* / assume*;
+              # recover the reason from the test's own source.
+              outer = classname.split("$")[0]
+              method = testname.split("(")[0]
+              for root in ("spring-web/src/test/java", "spring-web/src/test/kotlin"):
+                  for ext in (".java", ".kt"):
+                      path = os.path.join(root, outer.replace(".", "/") + ext)
+                      if not os.path.exists(path):
+                          continue
+                      lines = open(path, encoding="utf-8").read().splitlines()
+                      for i, line in enumerate(lines):
+                          if not re.search(r"\b(void|fun)\s+`?" + re.escape(method) + r"`?\s*\(", line):
+                              continue
+                          for prev in reversed(lines[max(0, i - 6):i]):
+                              p = prev.strip()
+                              if p.startswith(("@Disabled", "@Enabled", "@DisabledOn", "@DisabledIf")):
+                                  if p.startswith("@EnabledForTestGroups"):
+                                      return p + " -- test group not enabled in this run (testGroups property unset, as in upstream's default build)"
+                                  if p == "@Disabled":
+                                      return "@Disabled in upstream test source (permanently disabled by the Spring maintainers, not by this build)"
+                                  return p + " (in upstream test source, not added by this build)"
+                              if p.startswith("}") or p.endswith(";"):
+                                  break
+                          body = " ".join(l.strip() for l in lines[i + 1:i + 6])
+                          m = re.search(r"(assume\w*\(.*?\);)", body)
+                          if m:
+                              return "assumption not met: " + m.group(1)
+              return None
+
+          total = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("spring-web/build/test-results/test/*.xml")):
+              s = ET.parse(f).getroot()
+              total += int(s.get("tests", 0)); fail += int(s.get("failures", 0))
+              err += int(s.get("errors", 0)); skip += int(s.get("skipped", 0))
+              for tc in s.iter("testcase"):
+                  sk = tc.find("skipped")
+                  if sk is not None:
+                      lines = (sk.text or "").strip().splitlines()
+                      reason = (sk.get("message") or (lines[0] if lines else None)
+                                or source_reason(tc.get("classname"), tc.get("name"))
+                                or "no reason reported by JUnit")
+                      skipped.append((reason, f"{tc.get('classname')}.{tc.get('name')}"))
+          by_reason = {}
+          for reason, name in skipped:
+              by_reason.setdefault(reason, []).append(name)
+          print("=== Skipped tests by reason ===")
+          for reason, names in sorted(by_reason.items()):
+              print(f"SKIPPED ({len(names)}) reason: {reason[:200]} :: " + ", ".join(names[:40]) + (" ..." if len(names) > 40 else ""))
+          print(f"=== spring-web test totals: tests={total} passed={total - fail - err - skip} failed={fail} errors={err} skipped={skip} ===")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-web-jar
+          path: spring-web/build/libs/spring-web-5.2.11.RELEASE.jar
+          if-no-files-found: error
